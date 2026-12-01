@@ -427,11 +427,12 @@ func (b *BrowserAuth) redeemRefreshToken(ctx context.Context, refreshToken strin
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
+	trackGrantBody := supportsRefreshGrantTracking(transport)
 	cfg := b.oauth2
 	credential := &oauth2.Token{RefreshToken: refreshToken}
 	redeem := func() (*oauth2.Token, error) {
 		client := refreshClient
-		tracked := refreshGrantTransport{transport: transport}
+		tracked := refreshGrantTransport{transport: transport, trackGrantBody: trackGrantBody}
 		client.Transport = &tracked
 		token, err := cfg.TokenSource(oidc.ClientContext(ctx, &client), credential).Token()
 		if err != nil {

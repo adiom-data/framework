@@ -515,6 +515,13 @@ leaves the session available for retry, even if its body cannot be read. A TLS
 certificate failure or a timeout while the standard HTTP transport waits for
 a connection also leaves the session available for retry.
 
+Custom refreshers can implement `browserauth.SessionRefreshChecker` to skip
+refresh when a session has no usable refresh credentials. The endpoint calls
+`CanRefreshSession(session)` before acquiring ownership and checks again
+against the latest session once it has ownership. Keep the check local and
+read-only. Custom refreshers without this check can still refresh sessions
+using credentials from another source.
+
 Silent refresh requires a store that implements `browserauth.SessionUpdateStore`
 so the endpoint can save or revoke the session under exclusive ownership.
 If a session needs refresh and the store lacks that interface, the endpoint
@@ -580,6 +587,15 @@ are retained. With no client secret, the client ID is sent in the form body
 by default. Set `Config.TokenEndpointAuthStyle` to override the selected
 client authentication style. Refresh uses the provider's token endpoint
 directly and rejects redirects so the refresh token stays at that endpoint.
+
+A transparent `http.RoundTripper` wrapper can implement
+`browserauth.RefreshGrantTrackingTransport` and return true from
+`SupportsRefreshGrantTracking()` to enable the same grant tracking as the
+standard transport. The wrapper must forward `Request.Body` and
+`Request.GetBody` for sends and replays, honor their read errors, and support
+cancellation through the request context. This lets the framework preserve a
+session when it can establish that no attempt sent the grant. If the
+provider may have received the grant, the outcome remains uncertain.
 
 ### Application-owned session metadata and custom callbacks
 

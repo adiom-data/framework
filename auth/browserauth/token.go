@@ -35,7 +35,7 @@ var (
 	errSessionStoreNotConfigured = errors.Join(errNotConfigured, errors.New("session store is not configured"))
 	errRefreshStoreNotConfigured = errors.Join(errNotConfigured, errors.New("session refresh requires a store that implements SessionUpdateStore"))
 	errRepeatedSessionUpdate     = errors.New("browserauth: session store ran the refresh callback more than once")
-	errSessionAlreadyFresh       = errors.New("browserauth: session already refreshed")
+	errSessionRefreshSkipped     = errors.New("browserauth: session refresh skipped")
 )
 
 const DefaultRefreshLeeway = time.Minute
@@ -49,6 +49,16 @@ const refreshWriteTimeout = 5 * time.Second
 // Preserve other failures, or wrap auth.ErrUnavailable for a temporary failure.
 type SessionRefresher interface {
 	RefreshSession(context.Context, Session) (Session, error)
+}
+
+// SessionRefreshChecker is an optional capability for a SessionRefresher.
+// CanRefreshSession reports whether the refresher can attempt refresh for the
+// given session. Returning false skips refresh for that session. Refreshers
+// without this capability are assumed eligible when upstream state is due.
+// The endpoint may check before and after acquiring refresh ownership. Keep
+// the check read-only and local to the session and refresher configuration.
+type SessionRefreshChecker interface {
+	CanRefreshSession(Session) bool
 }
 
 // TokenEndpoint mints final API tokens from browser auth sessions.
@@ -267,15 +277,15 @@ func (e TokenEndpoint) refreshSession(ctx context.Context, session Session) (Ses
 	stopWaiting := context.AfterFunc(refreshCtx, cancelStore)
 	defer stopWaiting()
 	var outcomeErr error
-	var freshSession Session
+	var unchangedSession Session
 	session, err := store.UpdateSession(storeCtx, session.ID, func(locked Session) (Session, error) {
 		now := e.now()
 		if err := checkSessionLifetime(locked, now); err != nil {
 			return Session{}, err
 		}
 		if !e.shouldRefresh(locked, now) {
-			freshSession = locked
-			return Session{}, errSessionAlreadyFresh
+			unchangedSession = locked
+			return Session{}, errSessionRefreshSkipped
 		}
 		if err := refreshCtx.Err(); err != nil {
 			return Session{}, err
@@ -298,8 +308,8 @@ func (e TokenEndpoint) refreshSession(ctx context.Context, session Session) (Ses
 		}
 		return refreshed, err
 	})
-	if isSessionAlreadyFresh(err) {
-		session, err = freshSession, nil
+	if isSessionRefreshSkipped(err) {
+		session, err = unchangedSession, nil
 	}
 	if ctxErr := refreshCtx.Err(); ctxErr != nil || err != nil || outcomeErr != nil {
 		return Session{}, errors.Join(ctxErr, err, outcomeErr)
@@ -309,9 +319,9 @@ func (e TokenEndpoint) refreshSession(ctx context.Context, session Session) (Ses
 
 // Stores may wrap a callback error. Ignore the no-write signal only if it
 // is the sole cause so a store failure still reaches the caller.
-func isSessionAlreadyFresh(err error) bool {
+func isSessionRefreshSkipped(err error) bool {
 	for err != nil {
-		if err == errSessionAlreadyFresh {
+		if err == errSessionRefreshSkipped {
 			return true
 		}
 		if joined, ok := err.(interface{ Unwrap() []error }); ok {
@@ -365,13 +375,17 @@ func (e TokenEndpoint) shouldRefresh(session Session, now time.Time) bool {
 	if e.Refresher == nil {
 		return false
 	}
-	if _, builtIn := e.Refresher.(*BrowserAuth); builtIn && !session.hasRefreshToken() {
+	if !session.UpstreamExpiresAt.IsZero() && now.Add(e.refreshLeeway()).Before(session.UpstreamExpiresAt) {
 		return false
 	}
-	if session.UpstreamExpiresAt.IsZero() {
+	switch refresher := e.Refresher.(type) {
+	case *BrowserAuth:
+		return session.hasRefreshToken()
+	case SessionRefreshChecker:
+		return refresher.CanRefreshSession(session)
+	default:
 		return true
 	}
-	return !now.Add(e.refreshLeeway()).Before(session.UpstreamExpiresAt)
 }
 
 func (e TokenEndpoint) refreshLeeway() time.Duration {

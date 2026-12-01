@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -23,6 +24,13 @@ import (
 type browserTestTransport func(*http.Request) (*http.Response, error)
 
 func (f browserTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type trackingBrowserTestTransport struct {
+	browserTestTransport
+	tracking bool
+}
+
+func (t trackingBrowserTestTransport) SupportsRefreshGrantTracking() bool { return t.tracking }
 
 type legacyBrowserTestTransport struct {
 	browserTestTransport
@@ -344,14 +352,85 @@ func TestBrowserRefreshConnectionQueueTimeoutPreservesSession(t *testing.T) {
 	}
 }
 
+func TestBrowserRefreshWrappedTransportHandshakeTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		tracking bool
+	}{
+		{name: "conservative by default"},
+		{name: "tracking opted in", tracking: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Establish the connection and leave its peer idle during TLS.
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			base := &http.Transport{
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return conn, nil
+				},
+				TLSHandshakeTimeout: 50 * time.Millisecond,
+			}
+			defer base.CloseIdleConnections()
+			calls := 0
+			client := &http.Client{Transport: trackingBrowserTestTransport{
+				browserTestTransport: func(req *http.Request) (*http.Response, error) {
+					calls++
+					if req.URL.Host != "provider.example" {
+						return nil, errors.New("unexpected provider URL")
+					}
+					return base.RoundTrip(req)
+				},
+				tracking: tc.tracking,
+			}}
+
+			endpoint := securityTokenEndpoint(t)
+			store := endpoint.Store.(memorySessionStore)
+			session := store["session"]
+			session.RefreshToken = "original"
+			store[session.ID] = session
+			endpoint.Store = testSessionUpdateStore{store}
+			endpoint.Refresher = &BrowserAuth{
+				httpClient: client,
+				oauth2: oauth2.Config{ClientID: "client", Endpoint: oauth2.Endpoint{
+					TokenURL: "https://provider.example/token", AuthStyle: oauth2.AuthStyleInParams,
+				}},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			request := securitySessionRequest(http.MethodPost, "/auth/token").WithContext(ctx)
+			_, err := endpoint.ResolveSession(request)
+			var timeout net.Error
+			if calls != 1 || ctx.Err() != nil || !errors.As(err, &timeout) || !timeout.Timeout() || TokenErrorStatus(err) != http.StatusServiceUnavailable {
+				t.Fatalf("refresh error=%v calls=%d want TLS handshake timeout and HTTP 503", err, calls)
+			}
+			wantRevoked := !tc.tracking
+			if unknown := errors.Is(err, ErrRefreshOutcomeUnknown); unknown != wantRevoked {
+				t.Fatalf("unknown outcome=%t want %t", unknown, wantRevoked)
+			}
+			saved := store[session.ID]
+			if revoked := !saved.RevokedAt.IsZero(); revoked != wantRevoked || saved.RefreshToken != session.RefreshToken {
+				t.Fatalf("unexpected stored refresh state, revoked=%t want %t", revoked, wantRevoked)
+			}
+		})
+	}
+}
+
 func TestBrowserRefreshInterruptedAfterSendingGrantRevokesSession(t *testing.T) {
 	t.Parallel()
-	for _, useClientTimeout := range []bool{false, true} {
-		name := "request cancellation"
-		if useClientTimeout {
-			name = "HTTP client timeout"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		useClientTimeout bool
+		wrappedTransport bool
+	}{
+		{name: "request cancellation"},
+		{name: "HTTP client timeout", useClientTimeout: true},
+		{name: "request cancellation with tracking wrapper", wrappedTransport: true},
+		{name: "HTTP client timeout with tracking wrapper", useClientTimeout: true, wrappedTransport: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			grantReceived := make(chan struct{})
@@ -361,7 +440,7 @@ func TestBrowserRefreshInterruptedAfterSendingGrantRevokesSession(t *testing.T) 
 					return
 				}
 				close(grantReceived)
-				if !useClientTimeout {
+				if !tc.useClientTimeout {
 					cancel()
 				}
 				<-r.Context().Done()
@@ -369,8 +448,14 @@ func TestBrowserRefreshInterruptedAfterSendingGrantRevokesSession(t *testing.T) 
 			defer server.Close()
 
 			client := server.Client()
+			if tc.wrappedTransport {
+				client = &http.Client{Transport: trackingBrowserTestTransport{
+					browserTestTransport: client.Transport.RoundTrip,
+					tracking:             true,
+				}}
+			}
 			var wantErr error = context.Canceled
-			if useClientTimeout {
+			if tc.useClientTimeout {
 				client.Timeout = 500 * time.Millisecond
 				wantErr = context.DeadlineExceeded
 			}

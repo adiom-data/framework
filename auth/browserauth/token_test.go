@@ -282,6 +282,70 @@ func TestTokenEndpointWithBuiltInRefresherAndPlainStore(t *testing.T) {
 	}
 }
 
+func TestTokenEndpointChecksCustomRefreshEligibility(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		optIn        bool
+		initialToken string
+		lockedToken  string
+		fresh        bool
+		wantClaim    bool
+		wantRefresh  bool
+		wantChecks   int
+	}{
+		{name: "ineligible before claim", optIn: true, wantChecks: 1},
+		{name: "eligibility changes before claim", optIn: true, initialToken: "old", wantClaim: true, wantChecks: 2},
+		{name: "eligible", optIn: true, initialToken: "old", lockedToken: "new", wantClaim: true, wantRefresh: true, wantChecks: 2},
+		{name: "fresh upstream state", optIn: true, fresh: true},
+		{name: "embedded browser refresher without checker", wantClaim: true, wantRefresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := securityTokenEndpoint(t)
+			initial := endpoint.Store.(memorySessionStore)["session"]
+			initial.RefreshToken = tc.initialToken
+			initial.UpstreamExpiresAt = time.Now().Add(-time.Minute)
+			if tc.fresh {
+				initial.UpstreamExpiresAt = time.Now().Add(time.Hour)
+			}
+			locked := initial
+			locked.RefreshToken = tc.lockedToken
+			store := &lockedSessionStore{initial: initial, locked: locked}
+			endpoint.Store = store
+
+			refresher := refresherFunc(func(_ context.Context, session Session) (Session, error) {
+				if !tc.wantRefresh {
+					t.Fatal("refresher called for an ineligible session")
+				}
+				if session.RefreshToken != tc.lockedToken {
+					t.Fatal("refresher did not receive the session under ownership")
+				}
+				return session, nil
+			})
+			endpoint.Refresher = embeddedBrowserRefresher{BrowserAuth: &BrowserAuth{}, refresh: refresher}
+			checks := 0
+			if tc.optIn {
+				endpoint.Refresher = checkingRefresher{
+					refresherFunc: refresher,
+					check: func(session Session) bool {
+						checks++
+						return session.hasRefreshToken()
+					},
+				}
+			}
+
+			token, err := endpoint.Mint(securitySessionRequest(http.MethodPost, "/auth/token"))
+			if err != nil || token == "" {
+				t.Fatalf("expected a token for the active browser session: %v", err)
+			}
+			if store.updateCalled != tc.wantClaim || store.updated != tc.wantRefresh || checks != tc.wantChecks {
+				t.Fatalf("ownership=%t wrote=%t checks=%d, want ownership=%t wrote=%t checks=%d",
+					store.updateCalled, store.updated, checks, tc.wantClaim, tc.wantRefresh, tc.wantChecks)
+			}
+		})
+	}
+}
+
 func TestTokenEndpointSkipsRefreshWhenUpstreamTokenIsFresh(t *testing.T) {
 	t.Parallel()
 
@@ -503,6 +567,24 @@ type refresherFunc func(context.Context, Session) (Session, error)
 
 func (f refresherFunc) RefreshSession(ctx context.Context, session Session) (Session, error) {
 	return f(ctx, session)
+}
+
+type checkingRefresher struct {
+	refresherFunc
+	check func(Session) bool
+}
+
+func (r checkingRefresher) CanRefreshSession(session Session) bool {
+	return r.check(session)
+}
+
+type embeddedBrowserRefresher struct {
+	*BrowserAuth
+	refresh refresherFunc
+}
+
+func (r embeddedBrowserRefresher) RefreshSession(ctx context.Context, session Session) (Session, error) {
+	return r.refresh(ctx, session)
 }
 
 type lockedSessionStore struct {

@@ -177,7 +177,7 @@ func (s SQLSessionStore) UpdateSession(ctx context.Context, id string, update fu
 	}
 	version := session.UpdatedAt
 	next, err := update(session)
-	if !isSessionAlreadyFresh(err) {
+	if !isSessionRefreshSkipped(err) {
 		if err != nil {
 			return Session{}, err
 		}

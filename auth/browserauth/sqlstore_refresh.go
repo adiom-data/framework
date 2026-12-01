@@ -31,7 +31,7 @@ func (s SQLSessionStore) updateSessionWithLease(ctx context.Context, id string, 
 	}
 	version := session.UpdatedAt
 	next, err := update(session)
-	if isSessionAlreadyFresh(err) {
+	if isSessionRefreshSkipped(err) {
 		return s.finishUnchangedSession(ctx, session, leaseID)
 	}
 	if err != nil {

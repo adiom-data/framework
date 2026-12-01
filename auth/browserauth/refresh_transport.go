@@ -6,6 +6,17 @@ import (
 	"sync/atomic"
 )
 
+// RefreshGrantTrackingTransport lets a custom HTTP transport opt into
+// tracking whether a refresh grant could have been sent. Return true only
+// if the transport obtains request body data through Request.Body or
+// Request.GetBody, respects their read errors, and honors cancellation
+// through the request context. Transparent wrappers around http.Transport
+// can opt in. The standard *http.Transport is tracked automatically.
+type RefreshGrantTrackingTransport interface {
+	http.RoundTripper
+	SupportsRefreshGrantTracking() bool
+}
+
 type refreshGrantFailure uint8
 
 const (
@@ -20,7 +31,8 @@ const (
 )
 
 type refreshGrantTransport struct {
-	transport http.RoundTripper
+	transport      http.RoundTripper
+	trackGrantBody bool
 	// Read after the exchange. The HTTP client can replace transport errors
 	// on timeout, and the OAuth client can discard status on body-read errors.
 	failure        refreshGrantFailure
@@ -28,8 +40,7 @@ type refreshGrantTransport struct {
 }
 
 func (t *refreshGrantTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	_, standard := t.transport.(*http.Transport)
-	trackBody := standard && req.Body != nil
+	trackBody := t.trackGrantBody && req.Body != nil
 	var state atomic.Uint32
 	request := req
 	if trackBody {
@@ -60,14 +71,23 @@ func (t *refreshGrantTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return response, err
 }
 
-// CancelRequest forwards legacy cancellation for custom transports.
+// CancelRequest forwards legacy cancellation for transports without grant tracking.
 func (t *refreshGrantTransport) CancelRequest(req *http.Request) {
-	if _, standard := t.transport.(*http.Transport); standard {
+	if t.trackGrantBody {
+		// The tracked request keeps its context and may have been cloned.
 		return
 	}
 	if legacy, ok := t.transport.(interface{ CancelRequest(*http.Request) }); ok {
 		legacy.CancelRequest(req)
 	}
+}
+
+func supportsRefreshGrantTracking(transport http.RoundTripper) bool {
+	if _, standard := transport.(*http.Transport); standard {
+		return true
+	}
+	tracked, ok := transport.(RefreshGrantTrackingTransport)
+	return ok && tracked.SupportsRefreshGrantTracking()
 }
 
 type refreshGrantBody struct {

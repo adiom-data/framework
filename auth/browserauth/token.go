@@ -22,32 +22,49 @@ import (
 // auth.ErrUnavailable when a dependency is temporarily unavailable.
 var ErrInvalidSession = errors.New("browserauth: invalid session")
 
+// ErrRefreshOutcomeUnknown means the provider may have consumed the refresh
+// token but the replacement could not be confirmed. The token endpoint revokes
+// a session when its refresher returns or wraps this error.
+var ErrRefreshOutcomeUnknown = errors.New("browserauth: upstream refresh outcome is unknown")
+
 var (
 	errMissingSession            = fmt.Errorf("%w: missing session", ErrInvalidSession)
 	errExpiredSession            = fmt.Errorf("%w: expired session", ErrInvalidSession)
 	errRevokedSession            = fmt.Errorf("%w: revoked session", ErrInvalidSession)
 	errNotConfigured             = errors.New("browserauth: not configured")
 	errSessionStoreNotConfigured = errors.Join(errNotConfigured, errors.New("session store is not configured"))
+	errRefreshStoreNotConfigured = errors.Join(errNotConfigured, errors.New("session refresh requires a store that implements SessionUpdateStore"))
+	errRepeatedSessionUpdate     = errors.New("browserauth: session store ran the refresh callback more than once")
+	errSessionAlreadyFresh       = errors.New("browserauth: session already refreshed")
 )
 
 const DefaultRefreshLeeway = time.Minute
+const DefaultRefreshTimeout = 10 * time.Second
+const refreshWriteTimeout = 5 * time.Second
 
 // SessionRefresher refreshes upstream browser auth state before token minting.
-// Return or wrap ErrInvalidSession for rejected credentials. Preserve other
-// failures, or wrap auth.ErrUnavailable to mark a temporary dependency failure.
+// Implementations must honor context cancellation and deadlines.
+// Return or wrap ErrInvalidSession for rejected credentials and
+// ErrRefreshOutcomeUnknown when the token may have been consumed.
+// Preserve other failures, or wrap auth.ErrUnavailable for a temporary failure.
 type SessionRefresher interface {
 	RefreshSession(context.Context, Session) (Session, error)
 }
 
 // TokenEndpoint mints final API tokens from browser auth sessions.
 type TokenEndpoint struct {
-	Store         SessionStore
-	Cookie        SessionCookie
+	Store  SessionStore
+	Cookie SessionCookie
+	// Refresher enables silent refresh. A store that implements
+	// SessionUpdateStore is required when a session needs refresh.
 	Refresher     SessionRefresher
 	RefreshLeeway time.Duration
-	Authorizer    auth.Authorizer
-	Issuer        *tokenissuer.Issuer
-	Now           func() time.Time
+	// RefreshTimeout bounds waiting for refresh ownership and the upstream
+	// refresh. Nonpositive values use DefaultRefreshTimeout.
+	RefreshTimeout time.Duration
+	Authorizer     auth.Authorizer
+	Issuer         *tokenissuer.Issuer
+	Now            func() time.Time
 }
 
 // TokenResponse is returned by TokenEndpoint.
@@ -175,8 +192,9 @@ func (e TokenEndpoint) mintFromSession(ctx context.Context, session Session) (st
 
 // TokenErrorStatus maps errors from TokenEndpoint methods to HTTP status codes.
 // It returns 200 for nil, 401 for missing or invalid sessions, 403 for explicit
-// permission denials, 503 for temporary dependency failures, and 500 for other
-// errors. Temporary failures take precedence over session-rejection markers.
+// permission denials, 503 for temporary dependency failures and unknown
+// refresh outcomes, and 500 for other errors. Temporary dependency failures
+// take precedence over session-rejection markers.
 // The status does not expose error details or establish whether an arbitrary
 // server error is safe to retry. Callers must use their own generic messages.
 func TokenErrorStatus(err error) int {
@@ -209,6 +227,8 @@ func TokenErrorStatus(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrInvalidSession):
 		return http.StatusUnauthorized
+	case errors.Is(err, ErrRefreshOutcomeUnknown):
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}
@@ -228,27 +248,83 @@ func tokenErrorMessage(status int) string {
 }
 
 func (e TokenEndpoint) refreshSession(ctx context.Context, session Session) (Session, error) {
-	if store, ok := e.Store.(SessionUpdateStore); ok {
-		return store.UpdateSession(ctx, session.ID, func(locked Session) (Session, error) {
-			now := e.now()
-			if err := checkSessionLifetime(locked, now); err != nil {
+	store, ok := e.Store.(SessionUpdateStore)
+	if !ok {
+		return Session{}, errRefreshStoreNotConfigured
+	}
+	timeout := e.RefreshTimeout
+	if timeout <= 0 {
+		timeout = DefaultRefreshTimeout
+	}
+	refreshCtx, cancelRefresh := context.WithTimeout(ctx, timeout)
+	defer cancelRefresh()
+	deadline, _ := refreshCtx.Deadline()
+	storeCtx, cancelStore := context.WithDeadline(context.WithoutCancel(ctx), deadline.Add(refreshWriteTimeout))
+	defer cancelStore()
+	storeCtx = context.WithValue(storeCtx, sessionRefreshKey{}, true)
+	// While waiting for ownership, cancellation stops the store operation.
+	// Once a provider call starts, keep ownership long enough to save its outcome.
+	stopWaiting := context.AfterFunc(refreshCtx, cancelStore)
+	defer stopWaiting()
+	var outcomeErr error
+	var freshSession Session
+	session, err := store.UpdateSession(storeCtx, session.ID, func(locked Session) (Session, error) {
+		now := e.now()
+		if err := checkSessionLifetime(locked, now); err != nil {
+			return Session{}, err
+		}
+		if !e.shouldRefresh(locked, now) {
+			freshSession = locked
+			return Session{}, errSessionAlreadyFresh
+		}
+		if err := refreshCtx.Err(); err != nil {
+			return Session{}, err
+		}
+		if !stopWaiting() {
+			if err := refreshCtx.Err(); err != nil {
 				return Session{}, err
 			}
-			if !e.shouldRefresh(locked, now) {
-				return locked, nil
-			}
-			refreshed, err := e.Refresher.RefreshSession(ctx, locked)
-			return refreshed, refreshCredentialError(err)
-		})
+			return Session{}, errRepeatedSessionUpdate
+		}
+		if err := refreshCtx.Err(); err != nil {
+			return Session{}, err
+		}
+		refreshed, err := e.Refresher.RefreshSession(refreshCtx, locked)
+		err = refreshCredentialError(err)
+		if errors.Is(err, ErrRefreshOutcomeUnknown) {
+			outcomeErr = err
+			locked.RevokedAt = e.now()
+			return locked, nil
+		}
+		return refreshed, err
+	})
+	if isSessionAlreadyFresh(err) {
+		session, err = freshSession, nil
 	}
-	session, err := e.Refresher.RefreshSession(ctx, session)
-	if err != nil {
-		return Session{}, refreshCredentialError(err)
-	}
-	if err := e.Store.Update(ctx, session); err != nil {
-		return Session{}, err
+	if ctxErr := refreshCtx.Err(); ctxErr != nil || err != nil || outcomeErr != nil {
+		return Session{}, errors.Join(ctxErr, err, outcomeErr)
 	}
 	return session, nil
+}
+
+// Stores may wrap a callback error. Ignore the no-write signal only if it
+// is the sole cause so a store failure still reaches the caller.
+func isSessionAlreadyFresh(err error) bool {
+	for err != nil {
+		if err == errSessionAlreadyFresh {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := joined.Unwrap()
+			if len(causes) != 1 {
+				return false
+			}
+			err = causes[0]
+		} else {
+			err = errors.Unwrap(err)
+		}
+	}
+	return false
 }
 
 func checkSessionLifetime(session Session, now time.Time) error {
@@ -287,6 +363,9 @@ func (e TokenEndpoint) now() time.Time {
 
 func (e TokenEndpoint) shouldRefresh(session Session, now time.Time) bool {
 	if e.Refresher == nil {
+		return false
+	}
+	if _, builtIn := e.Refresher.(*BrowserAuth); builtIn && !session.hasRefreshToken() {
 		return false
 	}
 	if session.UpstreamExpiresAt.IsZero() {

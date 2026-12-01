@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,7 +108,7 @@ func TestTokenEndpointResolveSessionAndMint(t *testing.T) {
 		},
 	}
 	resolver := TokenEndpoint{
-		Store: store,
+		Store: testSessionUpdateStore{store},
 		Refresher: refresherFunc(func(_ context.Context, session Session) (Session, error) {
 			if session.Metadata["connection_id"] != "trusted" {
 				t.Fatal("refresher did not receive session metadata")
@@ -210,6 +211,7 @@ func TestTokenEndpointRejectsSessionThatExpiresDuringRefresh(t *testing.T) {
 	t.Parallel()
 
 	endpoint := securityTokenEndpoint(t)
+	endpoint.Store = testSessionUpdateStore{endpoint.Store}
 	now := time.Now()
 	endpoint.Now = func() time.Time { return now }
 	endpoint.Refresher = refresherFunc(func(_ context.Context, session Session) (Session, error) {
@@ -245,6 +247,38 @@ func TestTokenEndpointRejectsSessionThatExpiresDuringAuthorization(t *testing.T)
 	now = expiresAt.Add(-time.Second)
 	if _, err := endpoint.Mint(req); !errors.Is(err, errExpiredSession) {
 		t.Fatalf("Mint error=%v want expired session", err)
+	}
+}
+
+func TestTokenEndpointWithBuiltInRefresherAndPlainStore(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		refreshToken string
+		wantErr      error
+	}{
+		{name: "no refresh token"},
+		{name: "blank refresh token", refreshToken: " \t"},
+		{name: "has refresh token", refreshToken: "refresh", wantErr: errRefreshStoreNotConfigured},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := securityTokenEndpoint(t)
+			store := endpoint.Store.(memorySessionStore)
+			session := store["session"]
+			session.RefreshToken = tc.refreshToken
+			session.UpstreamExpiresAt = time.Now().Add(-time.Minute)
+			store[session.ID] = session
+			endpoint.Refresher = &BrowserAuth{}
+
+			token, err := endpoint.Mint(securitySessionRequest(http.MethodPost, "/auth/token"))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Mint error=%v want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && token == "" {
+				t.Fatal("expected an API token for an active browser session")
+			}
+		})
 	}
 }
 
@@ -355,8 +389,12 @@ func TestTokenEndpointRechecksRefreshAfterSessionUpdateLock(t *testing.T) {
 	if _, err := endpoint.Mint(req); err != nil {
 		t.Fatal(err)
 	}
-	if !store.updated {
-		t.Fatal("session update hook was not called")
+	if !store.updateCalled || store.updated {
+		t.Fatal("a fresh session should be checked under ownership without writing it")
+	}
+	store.cleanupErr = errors.New("store failed to release ownership")
+	if _, err := endpoint.Mint(req); !errors.Is(err, store.cleanupErr) {
+		t.Fatalf("mint error=%v want ownership release error", err)
 	}
 }
 
@@ -468,9 +506,11 @@ func (f refresherFunc) RefreshSession(ctx context.Context, session Session) (Ses
 }
 
 type lockedSessionStore struct {
-	initial Session
-	locked  Session
-	updated bool
+	initial      Session
+	locked       Session
+	updateCalled bool
+	updated      bool
+	cleanupErr   error
 }
 
 func (s *lockedSessionStore) Create(context.Context, Session) (Session, error) {
@@ -490,9 +530,10 @@ func (s *lockedSessionStore) Revoke(context.Context, string) error {
 }
 
 func (s *lockedSessionStore) UpdateSession(_ context.Context, _ string, update func(Session) (Session, error)) (Session, error) {
+	s.updateCalled = true
 	session, err := update(s.locked)
 	if err != nil {
-		return Session{}, err
+		return Session{}, fmt.Errorf("session update: %w", errors.Join(err, s.cleanupErr))
 	}
 	s.updated = true
 	s.locked = session

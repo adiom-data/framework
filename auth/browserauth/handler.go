@@ -17,13 +17,18 @@ const DefaultSessionTTL = 24 * time.Hour
 type HandlerConfig struct {
 	BasePath string
 
-	Store         SessionStore
-	Cookie        SessionCookie
-	Authorizer    auth.Authorizer
-	Issuer        *tokenissuer.Issuer
+	Store      SessionStore
+	Cookie     SessionCookie
+	Authorizer auth.Authorizer
+	Issuer     *tokenissuer.Issuer
+	// Refresher enables silent refresh. Store must implement SessionUpdateStore
+	// when a session needs refresh.
 	Refresher     SessionRefresher
 	RefreshLeeway time.Duration
-	SessionTTL    time.Duration
+	// RefreshTimeout bounds the token endpoint's refresh operation.
+	// Nonpositive values use DefaultRefreshTimeout.
+	RefreshTimeout time.Duration
+	SessionTTL     time.Duration
 	// BeforeCreate runs application checks and may attach trusted metadata.
 	// An error prevents creation of the session and its cookie.
 	// Return or wrap auth.ErrPermissionDenied for a safe HTTP 403 response.
@@ -71,13 +76,14 @@ func (b *BrowserAuth) Handler(cfg HandlerConfig) http.Handler {
 		InvalidStateHandler: cfg.InvalidStateHandler,
 	}))
 	mux.Handle("/token", TokenEndpoint{
-		Store:         cfg.Store,
-		Cookie:        cfg.Cookie,
-		Refresher:     cfg.Refresher,
-		RefreshLeeway: cfg.RefreshLeeway,
-		Authorizer:    cfg.Authorizer,
-		Issuer:        cfg.Issuer,
-		Now:           cfg.Now,
+		Store:          cfg.Store,
+		Cookie:         cfg.Cookie,
+		Refresher:      cfg.Refresher,
+		RefreshLeeway:  cfg.RefreshLeeway,
+		RefreshTimeout: cfg.RefreshTimeout,
+		Authorizer:     cfg.Authorizer,
+		Issuer:         cfg.Issuer,
+		Now:            cfg.Now,
 	}.Handler())
 	mux.Handle("/logout", LogoutHandler{
 		Store:        cfg.Store,

@@ -6,14 +6,18 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adiom-data/framework/auth"
@@ -41,6 +45,10 @@ type Config struct {
 	Issuer       string
 	ClientID     string
 	ClientSecret string
+	// TokenEndpointAuthStyle overrides the provider's advertised client
+	// authentication style for code exchange and refresh. Public clients
+	// send their client ID in the form by default.
+	TokenEndpointAuthStyle oauth2.AuthStyle
 	// RedirectURL is the OIDC callback URL for normal auth flows. When
 	// ProxyRedirectURL is set, RedirectURL is instead the final app callback URL
 	// that the proxy should forward back to.
@@ -76,6 +84,7 @@ type BrowserAuth struct {
 	stateStore       StateStore
 	authCodeOptions  []oauth2.AuthCodeOption
 	httpClient       *http.Client
+	refreshFormAuth  atomic.Bool
 }
 
 // Tokens are returned after a successful callback exchange.
@@ -247,6 +256,11 @@ func New(ctx context.Context, cfg Config) (*BrowserAuth, error) {
 	if strings.TrimSpace(cfg.ClientID) == "" {
 		return nil, errors.New("browserauth: client ID is required")
 	}
+	switch cfg.TokenEndpointAuthStyle {
+	case oauth2.AuthStyleAutoDetect, oauth2.AuthStyleInHeader, oauth2.AuthStyleInParams:
+	default:
+		return nil, errors.New("browserauth: unsupported token endpoint auth style")
+	}
 	redirectURL := strings.TrimSpace(cfg.RedirectURL)
 	proxyRedirectURL := strings.TrimSpace(cfg.ProxyRedirectURL)
 	if redirectURL == "" && cfg.RedirectURLResolver == nil && proxyRedirectURL == "" {
@@ -278,10 +292,18 @@ func New(ctx context.Context, cfg Config) (*BrowserAuth, error) {
 		return nil, err
 	}
 	var metadata struct {
-		EndSessionURL string `json:"end_session_endpoint"`
+		EndSessionURL            string   `json:"end_session_endpoint"`
+		TokenEndpointAuthMethods []string `json:"token_endpoint_auth_methods_supported"`
 	}
 	if err := provider.Claims(&metadata); err != nil {
 		return nil, err
+	}
+	endpoint := provider.Endpoint()
+	endpoint.AuthStyle = cfg.TokenEndpointAuthStyle
+	formAuthOnly := slices.Contains(metadata.TokenEndpointAuthMethods, "client_secret_post") &&
+		!slices.Contains(metadata.TokenEndpointAuthMethods, "client_secret_basic")
+	if endpoint.AuthStyle == oauth2.AuthStyleAutoDetect && (cfg.ClientSecret == "" || formAuthOnly) {
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
 	}
 	scopes := append([]string{oidc.ScopeOpenID}, cfg.Scopes...)
 	if len(cfg.Scopes) == 0 {
@@ -306,7 +328,7 @@ func New(ctx context.Context, cfg Config) (*BrowserAuth, error) {
 		oauth2: oauth2.Config{
 			ClientID:     cfg.ClientID,
 			ClientSecret: cfg.ClientSecret,
-			Endpoint:     provider.Endpoint(),
+			Endpoint:     endpoint,
 			RedirectURL:  providerRedirectURL,
 			Scopes:       scopes,
 		},
@@ -354,15 +376,18 @@ func (b *BrowserAuth) SessionFromTokens(tokens Tokens) (Session, error) {
 
 // RefreshSession refreshes upstream OIDC token state, preserving session metadata.
 func (b *BrowserAuth) RefreshSession(ctx context.Context, session Session) (Session, error) {
-	if strings.TrimSpace(session.RefreshToken) == "" {
+	if !session.hasRefreshToken() {
 		return session, nil
 	}
-	ctx = b.clientContext(ctx)
-	tokenSource := b.oauth2.TokenSource(ctx, &oauth2.Token{RefreshToken: session.RefreshToken})
-	token, err := tokenSource.Token()
-	if err != nil {
-		return Session{}, refreshCredentialError(err)
+	if err := ctx.Err(); err != nil {
+		return Session{}, err
 	}
+	ctx = b.clientContext(ctx)
+	token, err := b.redeemRefreshToken(ctx, session.RefreshToken)
+	if err != nil {
+		return Session{}, err
+	}
+	rotated := token.RefreshToken != "" && token.RefreshToken != session.RefreshToken
 	if token.RefreshToken != "" {
 		session.RefreshToken = token.RefreshToken
 	}
@@ -373,14 +398,97 @@ func (b *BrowserAuth) RefreshSession(ctx context.Context, session Session) (Sess
 	}
 	claims, err := b.verifyIDToken(ctx, rawIDToken)
 	if err != nil {
+		if rotated {
+			err = errors.Join(ErrRefreshOutcomeUnknown, err)
+		}
 		return Session{}, err
 	}
 	subject, _ := claims["sub"].(string)
 	if strings.TrimSpace(subject) == "" || strings.TrimSpace(subject) != session.Subject {
-		return Session{}, fmt.Errorf("%w: refreshed token subject changed", ErrInvalidSession)
+		err := fmt.Errorf("%w: refreshed token subject changed", ErrInvalidSession)
+		if rotated {
+			err = errors.Join(ErrRefreshOutcomeUnknown, err)
+		}
+		return Session{}, err
 	}
 	session.Claims = claims
 	return session, nil
+}
+
+func (b *BrowserAuth) redeemRefreshToken(ctx context.Context, refreshToken string) (*oauth2.Token, error) {
+	client, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if client == nil {
+		client = http.DefaultClient
+	}
+	refreshClient := *client
+	// A redirect must not forward a refresh grant to another URL.
+	refreshClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	cfg := b.oauth2
+	credential := &oauth2.Token{RefreshToken: refreshToken}
+	redeem := func() (*oauth2.Token, error) {
+		client := refreshClient
+		tracked := refreshGrantTransport{transport: transport}
+		client.Transport = &tracked
+		token, err := cfg.TokenSource(oidc.ClientContext(ctx, &client), credential).Token()
+		if err != nil {
+			return nil, upstreamRefreshError(err, tracked.failure, tracked.responseStatus)
+		}
+		return token, nil
+	}
+	if cfg.Endpoint.AuthStyle == oauth2.AuthStyleAutoDetect && b.refreshFormAuth.Load() {
+		cfg.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+	}
+	if cfg.Endpoint.AuthStyle != oauth2.AuthStyleAutoDetect {
+		return redeem()
+	}
+	// The OAuth library's default probe retries on any error. Only retry
+	// with another client auth style when the provider rejected client auth.
+	cfg.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
+	token, err := redeem()
+	var rejected *oauth2.RetrieveError
+	if errors.As(err, &rejected) && rejected.Response != nil &&
+		(rejected.Response.StatusCode == http.StatusBadRequest || rejected.Response.StatusCode == http.StatusUnauthorized) &&
+		(rejected.ErrorCode == "invalid_client" || rejected.Response.StatusCode == http.StatusUnauthorized && rejected.ErrorCode == "") {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, errors.Join(ctxErr, err)
+		}
+		cfg.Endpoint.AuthStyle = oauth2.AuthStyleInParams
+		token, err = redeem()
+		if err == nil {
+			b.refreshFormAuth.Store(true)
+		}
+	}
+	return token, err
+}
+
+func upstreamRefreshError(err error, failure refreshGrantFailure, status int) error {
+	err = refreshCredentialError(err)
+	if errors.Is(err, ErrInvalidSession) || errors.Is(err, ErrRefreshOutcomeUnknown) || failure == refreshGrantUnsent {
+		return err
+	}
+	if failure == refreshGrantPossiblySent {
+		return errors.Join(ErrRefreshOutcomeUnknown, err)
+	}
+	var providerErr *oauth2.RetrieveError
+	if errors.As(err, &providerErr) && providerErr.Response != nil {
+		status = providerErr.Response.StatusCode
+	} else if status == http.StatusTooManyRequests {
+		return errors.Join(auth.ErrUnavailable, err)
+	}
+	if status >= 400 && status < 500 {
+		return err
+	}
+	// Dial and certificate verification failures occur before the grant is sent.
+	var opErr *net.OpError
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &opErr) && opErr.Op == "dial" || errors.As(err, &certErr) {
+		return err
+	}
+	return errors.Join(ErrRefreshOutcomeUnknown, err)
 }
 
 // LoginHandler redirects the browser to the OIDC provider.

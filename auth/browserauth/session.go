@@ -36,6 +36,10 @@ type Session struct {
 	RevokedAt         time.Time
 }
 
+func (s Session) hasRefreshToken() bool {
+	return strings.TrimSpace(s.RefreshToken) != ""
+}
+
 // SessionStore stores browser auth sessions behind an opaque cookie id.
 // Get should return or wrap ErrInvalidSession for an unknown session.
 // Preserve operational errors, or wrap auth.ErrUnavailable to mark a
@@ -47,13 +51,18 @@ type SessionStore interface {
 	Revoke(context.Context, string) error
 }
 
-// SessionUpdateStore updates a session while holding any store-specific lock.
-// Stores that support refresh-token rotation should implement this to prevent
-// concurrent refresh requests from overwriting each other.
+// SessionUpdateStore serializes updates to a session across refresh requests.
+// Call the update function at most once on the latest session while holding
+// exclusive ownership. Save its returned session before releasing ownership
+// if the function succeeds.
+// Wrappers should forward the operation context to the underlying store.
 // Return or wrap ErrInvalidSession for an unknown session; preserve other errors.
 type SessionUpdateStore interface {
 	UpdateSession(context.Context, string, func(Session) (Session, error)) (Session, error)
 }
+
+// sessionRefreshKey identifies an update that can redeem an upstream credential.
+type sessionRefreshKey struct{}
 
 // SessionCookie configures the browser auth session cookie.
 type SessionCookie struct {

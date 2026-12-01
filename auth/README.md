@@ -330,12 +330,13 @@ such as `/auth`:
 /auth/.well-known/jwks.json
 ```
 
-The composed handler serves those routes relative to its mount point:
+The composed handler serves those routes relative to its mount point. Create
+the table using the [browser session schema](#browser-session-schema) first:
 
 ```go
 handler := browserAuth.Handler(browserauth.HandlerConfig{
 	BasePath:   "/auth",
-	Store:      browserauth.SQLSessionStore{DB: db},
+	Store:      browserauth.SQLSessionStore{DB: db, UseRefreshLease: true},
 	Cookie:     browserauth.SessionCookie{},
 	Authorizer: authorizer,
 	Issuer:     issuer,
@@ -485,9 +486,9 @@ temporarily unavailable. The SQL store marks missing rows as invalid sessions
 while retaining `sql.ErrNoRows` as a cause. Temporary failures take precedence
 over invalid-session markers. An unknown store, refresh, authorization, or
 issuance error returns HTTP 500 rather than requiring a new login.
-`TokenEndpoint.Mint` retains original causes for `errors.Is`/`errors.As`;
-HTTP responses omit their details. The built-in handler does not clear the
-browser cookie or revoke the session on server failures.
+`TokenEndpoint.Mint` retains original causes for `errors.Is`/`errors.As`.
+HTTP responses omit their details, and the built-in handler leaves the browser
+cookie in place on failure.
 
 The browser session stores upstream auth state, not final app scopes. Final
 scopes should be resolved each time a new API token is minted. `SessionTTL` sets
@@ -500,15 +501,85 @@ allowance when checking JWT expiry.
 For silent refresh, configure `browserauth.TokenEndpoint.Refresher` with the
 `BrowserAuth` instance. The endpoint refreshes upstream OIDC state from the
 stored refresh token when `upstream_expires_at` is missing or within the
-configured refresh leeway. The default leeway is one minute. Stores can
-implement `browserauth.SessionUpdateStore` to coordinate concurrent refreshes;
-`SQLSessionStore` does this with a row lock.
+configured refresh leeway. The built-in refresher skips sessions without a
+refresh token. The default leeway is one minute. `RefreshTimeout`
+on `HandlerConfig` or `TokenEndpoint` defaults to 10 seconds and covers both
+waiting for refresh ownership and the upstream call. A shorter request deadline
+still applies. A timeout returns HTTP 503. Custom refreshers must honor the
+operation context. Return or wrap `browserauth.ErrRefreshOutcomeUnknown` if
+the provider may have consumed the refresh token and its replacement could
+not be confirmed. The endpoint uses that error to revoke the session and
+require a new login on the next request. The built-in refresher treats a
+lost response or upstream 5xx as potentially uncertain. An upstream HTTP 429
+leaves the session available for retry, even if its body cannot be read. A TLS
+certificate failure or a timeout while the standard HTTP transport waits for
+a connection also leaves the session available for retry.
+
+Silent refresh requires a store that implements `browserauth.SessionUpdateStore`
+so the endpoint can save or revoke the session under exclusive ownership.
+If a session needs refresh and the store lacks that interface, the endpoint
+returns HTTP 500 before calling the provider. Plain `SessionStore` implementations
+can serve sessions that do not need refresh.
+
+The default SQL row-lock mode for token refresh is deprecated and planned for
+removal. It holds a transaction and database connection during the provider
+call. Existing tables need the following schema change before switching to
+lease mode.
+
+```sql
+alter table auth_sessions
+  add column refresh_lease_id text,
+  add column refresh_lease_until timestamptz,
+  add column if not exists metadata jsonb not null default '{}'::jsonb;
+```
+
+After the schema change, enable `SQLSessionStore.UseRefreshLease` on all
+instances that share the session table together. Running both modes against
+the same table can allow duplicate refreshes.
+
+If you use a custom `MetadataColumn`, drain requests to those instances and
+pause background session writers before renaming or copying the column.
+
+- **Rename the column.** If `metadata` does not exist, rename the custom
+  column after draining, then apply the schema change above.
+- **Copy the data.** Apply the schema change ahead of the cutover, then copy
+  the custom column's values into `metadata` after draining.
+
+Remove the custom `MetadataColumn` setting and switch all instances to lease
+mode before resuming traffic and background writes.
+
+Only the current claim owner can save rotated credentials, and the write
+requires an active session. An abandoned claim requires a new login once it
+expires. This also protects the session when a worker exits before saving an
+outcome. Row-lock mode can revoke an uncertain session when its transaction
+is still available. Claim mode also records ownership before the provider call
+so it can make that decision after a worker crash or lost transaction.
+
+Direct calls to `SQLSessionStore.UpdateSession` use a row lock for the edit.
+With leases enabled, an outstanding refresh claim causes the edit to return
+`ErrSessionConflict` before the callback runs. An edit that fails validation
+rolls back without creating a refresh claim.
+
+The token endpoint gives a refresh that has started up to five additional
+seconds after the refresh deadline to save its outcome, even if the requester
+disconnects. This works through `SessionUpdateStore`, including wrappers
+that forward it. Lease mode can also spend up to five seconds clearing a
+claim after a failed or canceled acquisition, even if the provider call
+never started.
+
+A request that finds another worker already refreshed the session returns
+the fresh session without advancing `UpdatedAt`. Stores should call the
+update callback once while holding exclusive ownership, then save its
+result before releasing ownership.
 
 `browserauth.Config.HTTPClient` applies to discovery, JWKS retrieval, authorization
 code exchange, and refresh. An explicitly configured client takes precedence
 over one in the operation context. When unset, operations use the client in
 their context or Go's default HTTP client. Operation cancellation and deadlines
-are retained.
+are retained. With no client secret, the client ID is sent in the form body
+by default. Set `Config.TokenEndpointAuthStyle` to override the selected
+client authentication style. Refresh uses the provider's token endpoint
+directly and rejects redirects so the refresh token stays at that endpoint.
 
 ### Application-owned session metadata and custom callbacks
 
@@ -520,19 +591,14 @@ The framework does not automatically put it in the final API JWT. Populate it
 from validated application configuration, not IdP claims or unvalidated callback
 parameters. Resolve current permissions through the authorizer as usual.
 
-Metadata persistence is **opt-in** for `SQLSessionStore`. Set `MetadataColumn`
-to the name of a JSONB column in the [session table](#browser-session-schema):
-
-```go
-store := browserauth.SQLSessionStore{DB: db, MetadataColumn: "metadata"}
-```
-
-With `MetadataColumn` unset, the SQL store returns
-`browserauth.ErrSessionMetadataDisabled` if asked to write non-empty metadata.
+In lease mode, `SQLSessionStore` uses the `metadata` JSONB column. Apps can leave
+`Session.Metadata` empty, which the SQL store persists as `{}`. The deprecated
+`MetadataColumn` setting applies to row-lock mode. In that mode, a store with
+`MetadataColumn` unset returns
+`browserauth.ErrSessionMetadataDisabled` for a non-empty metadata write.
 Custom session stores must persist metadata on creation and updates, including
-transactional refresh updates. Session metadata may be empty; applications
-decide whether their checks require it. Applications with multiple provider
-connections still select the appropriate refresher using their connection ID.
+refresh updates. Applications with multiple provider connections can select
+the appropriate refresher using their connection ID.
 
 Use the public `SessionCallback` helper when a custom callback needs the standard
 session creation, cookie, and redirect sequence:
@@ -630,8 +696,9 @@ application HTTP layer.
 ## Browser Session Schema
 
 The framework defines the `browserauth.SessionStore` interface and includes a
-Postgres-compatible `browserauth.SQLSessionStore`. Create the session table with
-the following schema:
+Postgres-compatible `browserauth.SQLSessionStore`. For new deployments, create
+the session table with the following schema and enable
+`SQLSessionStore.UseRefreshLease`:
 
 ```sql
 create table auth_sessions (
@@ -642,13 +709,13 @@ create table auth_sessions (
 
   refresh_token text not null,
   claims jsonb not null default '{}'::jsonb,
-
-  -- Optional: enable with SQLSessionStore.MetadataColumn = "metadata".
-  -- metadata jsonb not null default '{}'::jsonb,
+  metadata jsonb not null default '{}'::jsonb,
 
   expires_at timestamptz not null,
   upstream_expires_at timestamptz,
   revoked_at timestamptz,
+  refresh_lease_id text,
+  refresh_lease_until timestamptz,
 
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -668,6 +735,12 @@ expiration used to decide when to refresh. `(issuer, subject)` should be indexed
 for user/session lookup, but it should not be unique on the session table
 because one upstream user can have multiple browser sessions. App-owned user
 mapping tables may choose to enforce uniqueness on `(issuer, subject)`.
+
+Both SQL modes reject writes to revoked sessions and compare `UpdatedAt` with
+the stored value before writing. For `Update`, preserve the `UpdatedAt` returned
+by the store. If the write returns `ErrSessionConflict`, reload the session
+before retrying. Use `UpdateSession` for an atomic read and update. It returns
+the new stored timestamp.
 
 `SQLSessionStore` stores refresh tokens as provided. For production browser
 sessions, encrypt them at the database/storage layer or wrap `SessionStore` with
